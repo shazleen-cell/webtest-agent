@@ -17,7 +17,8 @@ against the real test-account values in SITE/settings.local.md: if one is found,
 Exit code: 0 = sent or dry run, 1 = not sent because of an error or a secret found, 2 = wrong arguments.
 A failed post never changes the run's results or reports.
 """
-import glob, json, os, re, sys, urllib.error, urllib.request
+import csv, glob, json, os, re, sys, urllib.error, urllib.request
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -26,6 +27,7 @@ from scrub_secrets import load_secrets  # noqa: E402
 
 PROJECT = Path(__file__).resolve().parents[2]
 CONFIG = PROJECT / ".claude" / "slack.local.md"
+LEDGER = PROJECT / "spend" / "ledger.csv"  # this tester's real-card spend, git-ignored
 MAX_LISTED = 10
 # Anything that looks like an evidence file is cut out of the reasons shown in Slack.
 EVIDENCE = re.compile(r"\S+\.(png|jpe?g|gif|mp4|webm|zip|pdf|json|html)\b", re.I)
@@ -38,6 +40,33 @@ def load_tests(folder):
         with open(p, encoding="utf-8") as f:
             tests.append(json.load(f))
     return sorted(tests, key=lambda t: t["id"])
+
+
+def run_spend(tests, folder):
+    """Real-card money of these tests, from this tester's spend ledger (spend/ledger.csv, git-ignored).
+    A row belongs to the tests when its ID is a test's ledger_id, or its run and TC match a test.
+    Returns {currency: [paid total, unclear total, paid count]}; empty when there is no ledger or no row."""
+    if not LEDGER.exists():
+        return {}
+    label = os.path.basename(folder.rstrip("/"))
+    ids = {t.get("ledger_id") for t in tests if t.get("ledger_id")}
+    keys = {(t.get("run") or label, t["id"]) for t in tests}
+    out = {}
+    with open(LEDGER, encoding="utf-8-sig", newline="") as f:
+        for r in csv.DictReader(f):
+            if r.get("id") not in ids and (os.path.basename((r.get("run") or "").rstrip("/")), r.get("tc")) not in keys:
+                continue
+            try:
+                amount = Decimal(str(r.get("amount") or "0").replace(",", ""))
+            except InvalidOperation:
+                continue
+            tot = out.setdefault((r.get("currency") or "USD").upper(), [Decimal(0), Decimal(0), 0])
+            if r.get("status") == "paid":
+                tot[0] += amount
+                tot[2] += 1
+            elif r.get("status") == "unclear":
+                tot[1] += amount
+    return out
 
 
 def load_run_timing(folder, tests):
@@ -105,6 +134,12 @@ def build(folder, site, name):
     if real:
         paid = sum(1 for t in real if t.get("card_check") == "paid")
         lines.append(f"*Real-card payments:* {paid} of {len(real)} paid (counted in the pass rate; see the spend ledger for refunds)")
+    spend = run_spend(tests, folder)
+    if real or spend:
+        sym = {"USD": "$"}
+        parts = [f"{sym.get(c, c + ' ')}{v[0]:.2f}" + (f" (+ {sym.get(c, c + ' ')}{v[1]:.2f} unclear, check the card)" if v[1] else "")
+                 for c, v in sorted(spend.items())] or ["$0.00"]
+        lines.append("*Total Spend Payment:* " + ", ".join(parts))
     if cards:
         lines.append("*Card check:* " + ", ".join(f"{n} {CARD_LABELS.get(k, k).lower()}" for k, n in sorted(counts.items())))
         alarm = [t for t in cards if t.get("card_check") in ("accepted", "window_opened")]
